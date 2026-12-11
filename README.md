@@ -1,0 +1,92 @@
+# ia-routeur
+
+Un seul point d'entrée pour « demander à l'IA », partagé par BibinoTag et Douce Assiette.
+Gemini d'abord (offre gratuite), Claude en relais. Navigateur et Node, sans dépendance obligatoire.
+
+## Modes
+
+| Mode | Fournisseurs | Usage |
+| --- | --- | --- |
+| `AUTO` (défaut) | Gemini, puis Claude | gratuit tant que le quota Gemini tient |
+| `GEMINI` | Gemini | jamais payant |
+| `CLAUDE` | Claude | payant à l'usage, sans plafond |
+
+Règles de bascule :
+- **429** (quota épuisé), **5xx**, **réseau**, **réponse vide**, **pas de clé** : on passe au fournisseur suivant ;
+- **503 / 529** (surcharge) : nouvel essai après une courte pause, puis le suivant ;
+- **400, 401, 403** (demande ou clé invalide) : arrêt, un autre fournisseur n'y changerait rien.
+
+Si tout échoue, l'erreur rapportée est la plus parlante : le « quota épuisé » du premier fournisseur plutôt que l'erreur du relais.
+
+## Interface
+
+```js
+import { creerRouteurIA, MODES, ErreurIA } from "ia-routeur";
+
+const ia = creerRouteurIA({
+  cles: { gemini: process.env.GEMINI_API_KEY, claude: () => lireCleClaude() }, // texte ou fonction
+  mode: () => reglageUtilisateur(),        // "AUTO" | "GEMINI" | "CLAUDE", ou fonction (même asynchrone)
+  modeles: { claude: "claude-sonnet-5-5" }, // facultatif : remplace les modèles par défaut (MODELES)
+  journal: console.warn,                    // facultatif : bascules et échecs
+});
+
+const r = await ia.demander({
+  consignes: "Tu es sommelier…",
+  tours: [
+    { role: "user", texte: "Lis cette étiquette", images: [{ type: "image/jpeg", donnees: base64 }] },
+  ],
+  format: "json",                  // "texte" (défaut) ou "json" : réponse analysée dans r.donnees
+  flux: (morceau) => afficher(morceau), // facultatif : réponse au fil de l'eau
+  surReprise: () => effacer(),     // facultatif : un fournisseur a échoué en cours de route, le suivant reprend
+  annulation: controleur.signal,   // facultatif
+  effort: "low",                   // Claude : low | medium | high | xhigh | max
+  maxJetons: 16000,                // Claude : plafond de la réponse, réflexion comprise
+  temperature: 0.2,                // Gemini seulement
+  essaisSurcharge: 1,
+});
+// r = { texte, donnees, fournisseur: "gemini" | "claude", refuse, tronque, passes: [{ fournisseur, code, message }], brut }
+```
+
+Conversation : remettre la réponse dans l'historique avec son `brut`, pour que Claude retrouve ses blocs de réflexion :
+`tours.push({ role: "assistant", texte: r.texte, brut: r.brut })`.
+
+Erreurs : `ErreurIA` avec `code` (`quota`, `cle`, `credit`, `surcharge`, `panne`, `reseau`, `reponse_invalide`, `non_configure`, `annule`, `autre`),
+`statut` (HTTP), `message` en français, `details` (un élément par fournisseur essayé) et `cause` (erreur d'origine).
+
+Autres exports : `MODES`, `MODELES`, `LIBELLES`, `estMode`, `codeDe`, `decrireErreur`, `estIndisponible`, `estSurcharge`, `journalErreur`, `analyserJson`.
+
+## Installation
+
+### Node (BibinoTag)
+
+```bash
+npm install github:fesperiquette82/ia-routeur#v1.0.0 @google/genai @anthropic-ai/sdk
+```
+
+### Navigateur sans compilation (Douce Assiette)
+
+Copier `dist/ia-routeur.mjs` dans `vendor/`, avec les SDK construits pour le navigateur, puis :
+
+```js
+import { creerRouteurIA } from "./vendor/ia-routeur.mjs";
+const ia = creerRouteurIA({
+  cles: { gemini: () => localStorage.getItem("cleGemini"), claude: () => localStorage.getItem("cleClaude") },
+  navigateur: true,
+  charger: { gemini: () => import("./vendor/google-genai.mjs"), claude: () => import("./vendor/anthropic-sdk.mjs") },
+});
+```
+
+## Stabilité et mises à jour
+
+- L'interface ci-dessus est un contrat : on ajoute, on ne retire ni ne renomme rien sans version majeure.
+  `test/interface.test.js` échoue si un export disparaît.
+- Chaque version est une étiquette git (`v1.0.0`, `v1.1.0`…) décrite dans `CHANGELOG.md`.
+- Dans chaque application, Dependabot ouvre une demande de fusion à chaque nouvelle version ; les tests de
+  l'application tournent dessus avant la fusion.
+
+## Développement
+
+```bash
+npm test        # tests (fournisseurs simulés, aucun appel réel)
+npm run build   # dist/ia-routeur.mjs
+```

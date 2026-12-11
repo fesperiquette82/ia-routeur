@@ -1,0 +1,122 @@
+// ia-routeur : un seul point d'entrée pour « demander à l'IA », quel que soit le fournisseur.
+//
+//   AUTO   — Gemini d'abord (son offre gratuite ne coûte rien), Claude seulement si Gemini ne peut pas
+//            répondre (quota épuisé, surcharge, panne, pas de clé) ;
+//   GEMINI — Gemini seul : jamais payant, échoue quand le quota est épuisé ;
+//   CLAUDE — Claude seul.
+//
+// Interface stable (voir README) : on ajoute des options, on n'en retire ni n'en renomme aucune
+// sans changer de version majeure.
+import { ErreurIA, NonConfigure, LIBELLES, codeDe, decrireErreur, estAnnulation, estIndisponible, estSurcharge, journalErreur, statutDe } from "./erreurs.js";
+import { analyserJson } from "./json.js";
+import { fournisseurClaude, MODELE_CLAUDE } from "./fournisseurs/claude.js";
+import { fournisseurGemini, MODELE_GEMINI } from "./fournisseurs/gemini.js";
+
+export { ErreurIA, NonConfigure, LIBELLES, codeDe, decrireErreur, estIndisponible, estSurcharge, journalErreur, analyserJson };
+export const MODELES = Object.freeze({ gemini: MODELE_GEMINI, claude: MODELE_CLAUDE });
+export const MODES = Object.freeze({
+  AUTO: Object.freeze({ libelle: "Auto", aide: "Gemini (gratuit) d'abord ; Claude prend le relais quand le quota gratuit de Gemini est épuisé.", fournisseurs: ["gemini", "claude"] }),
+  GEMINI: Object.freeze({ libelle: "Gemini uniquement", aide: "Jamais payant ; s'arrête quand le quota gratuit est épuisé.", fournisseurs: ["gemini"] }),
+  CLAUDE: Object.freeze({ libelle: "Claude uniquement", aide: "Payant à l'usage (compte Anthropic), sans plafond quotidien.", fournisseurs: ["claude"] }),
+});
+export const estMode = (m) => typeof m === "string" && Object.hasOwn(MODES, m);
+
+const enFonction = (v) => (typeof v === "function" ? v : () => v);
+const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Crée un routeur.
+ * @param {object} options
+ * @param {{gemini?: string|(() => string), claude?: string|(() => string)}} options.cles  clés API (ou fonctions qui les lisent)
+ * @param {string|(() => string|Promise<string>)} [options.mode="AUTO"]  mode, ou fonction qui le lit (ex. réglage de l'utilisateur)
+ * @param {{gemini?: string, claude?: string}} [options.modeles]  modèles à utiliser à la place de MODELES
+ * @param {{gemini?: () => Promise<any>, claude?: () => Promise<any>}} [options.charger]  chargement des SDK (navigateur sans compilation)
+ * @param {boolean} [options.navigateur=false]  appel direct depuis un navigateur (clé de l'utilisateur)
+ * @param {boolean} [options.repliServeur=true]  repli de Claude sur un autre modèle en cas de refus (paramètre `fallbacks`)
+ * @param {(message: string) => void} [options.journal]  journal des bascules (ex. console.warn)
+ * @param {object} [options.fournisseurs]  implémentations de remplacement (tests)
+ */
+export function creerRouteurIA(options = {}) {
+  const cles = { gemini: enFonction(options.cles?.gemini ?? ""), claude: enFonction(options.cles?.claude ?? "") };
+  const lireMode = enFonction(options.mode ?? "AUTO");
+  const journal = options.journal ?? (() => {});
+  const fournisseurs = {
+    gemini: fournisseurGemini({ cle: cles.gemini, modele: options.modeles?.gemini, charger: options.charger?.gemini ?? (() => import("@google/genai")) }),
+    claude: fournisseurClaude({ cle: cles.claude, modele: options.modeles?.claude, charger: options.charger?.claude ?? (() => import("@anthropic-ai/sdk")),
+      navigateur: options.navigateur ?? false, repliServeur: options.repliServeur ?? true }),
+    ...options.fournisseurs,
+  };
+
+  async function ordre() {
+    const m = await lireMode();
+    return MODES[estMode(m) ? m : "AUTO"].fournisseurs;
+  }
+
+  /**
+   * Pose une question. Renvoie { texte, donnees, fournisseur, refuse, tronque, passes, brut }.
+   * @param {object} req
+   * @param {string} [req.consignes]  consignes système
+   * @param {{role: "user"|"assistant", texte: string, images?: {type: string, donnees: string}[], brut?: object}[]} req.tours
+   * @param {"texte"|"json"} [req.format="texte"]  "json" : la réponse est analysée dans `donnees`
+   * @param {(morceau: string) => void} [req.flux]  reçoit la réponse au fil de l'eau
+   * @param {() => void} [req.surReprise]  le fournisseur a échoué en cours de route ; le suivant reprend de zéro
+   * @param {AbortSignal} [req.annulation]
+   * @param {"low"|"medium"|"high"|"xhigh"|"max"} [req.effort="low"]  Claude seulement
+   * @param {number} [req.maxJetons=16000]  Claude seulement (réflexion comprise)
+   * @param {number} [req.temperature]  Gemini seulement
+   * @param {number} [req.essaisSurcharge=1]  nouveaux essais par fournisseur quand il est surchargé
+   */
+  async function demander(req) {
+    if (!Array.isArray(req?.tours) || !req.tours.length) throw new TypeError("demander : `tours` est obligatoire.");
+    const liste = await ordre();
+    const passes = [];
+    const echecs = [];
+    for (const [i, nom] of liste.entries()) {
+      const dernier = i === liste.length - 1;
+      for (let essai = 1; ; essai++) {
+        let texte = "";
+        try {
+          const r = await fournisseurs[nom](req, { annulation: req.annulation, surTexte: (d) => { texte += d; req.flux?.(d); } });
+          if (!texte.trim() && !r.refuse) throw Object.assign(new SyntaxError("Réponse vide."), { vide: true });
+          const donnees = req.format === "json" && !r.refuse ? analyserJson(texte) : undefined;
+          if (passes.length) journal(`ia-routeur : réponse de ${nom} après ${passes.map((p) => p.fournisseur).join(", ")}`);
+          return { texte, donnees, fournisseur: nom, refuse: Boolean(r.refuse), tronque: Boolean(r.tronque), passes, brut: r.brut };
+        } catch (e) {
+          if (texte) req.surReprise?.();
+          if (estAnnulation(e) || req.annulation?.aborted) throw new ErreurIA("Réponse interrompue.", { code: "annule", cause: e });
+          if (essai <= (req.essaisSurcharge ?? 1) && estSurcharge(e)) {
+            journal(`ia-routeur : ${nom} surchargé, nouvel essai (${essai})`);
+            await dormir(1200 * essai);
+            continue;
+          }
+          const message = decrireErreur(nom, e);
+          if (!dernier && estIndisponible(e)) {
+            if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${liste[i + 1]}`);
+            passes.push({ fournisseur: nom, code: codeDe(e), message });
+            echecs.push(e);
+            break;
+          }
+          // Plus rien à essayer : l'échec le plus parlant est celui d'un fournisseur précédent
+          // (« quota épuisé ») plutôt que l'erreur du relais, qui est seulement journalisée.
+          const avant = echecs.find((x) => !(x instanceof NonConfigure));
+          const principal = avant ?? e;
+          if (avant) journal(`ia-routeur : ${nom} a échoué aussi (${journalErreur(e)})`);
+          const details = [...passes, { fournisseur: nom, code: codeDe(e), message }];
+          throw new ErreurIA(details.filter((d) => d.code !== "non_configure" || details.length === 1).map((d) => d.message).join(" ") || message,
+            { code: codeDe(principal), statut: statutDe(principal), cause: principal, details });
+        }
+      }
+    }
+    throw new ErreurIA("Aucun moteur IA disponible.", { code: "non_configure" });
+  }
+
+  /** Fournisseurs qui ont une clé, dans l'ordre du mode courant. */
+  async function disponibles() {
+    return (await ordre()).filter((n) => Boolean(cles[n]?.()));
+  }
+
+  /** Quelles clés sont présentes (pour l'écran de réglages). */
+  const statut = () => ({ gemini: Boolean(cles.gemini()), claude: Boolean(cles.claude()) });
+
+  return Object.freeze({ demander, disponibles, statut });
+}

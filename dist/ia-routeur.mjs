@@ -1,0 +1,270 @@
+// src/erreurs.js
+var LIBELLES = { gemini: "Gemini", claude: "Claude" };
+var NonConfigure = class extends Error {
+  constructor(fournisseur) {
+    super(`${LIBELLES[fournisseur] ?? fournisseur} : pas de cl\xE9 API.`);
+    this.name = "NonConfigure";
+    this.fournisseur = fournisseur;
+  }
+};
+var ErreurIA = class extends Error {
+  constructor(message, { code, statut = null, cause, details = [] } = {}) {
+    super(message, { cause });
+    this.name = "ErreurIA";
+    this.code = code;
+    this.statut = statut;
+    this.details = details;
+  }
+};
+var statutDe = (e) => typeof e?.status === "number" ? e.status : typeof e?.statut === "number" ? e.statut : null;
+var estAnnulation = (e) => e?.name === "AbortError" || /abort/i.test(e?.constructor?.name || "");
+var estSurcharge = (e) => [503, 529].includes(statutDe(e));
+function estIndisponible(e) {
+  if (e instanceof NonConfigure || e?.vide) return true;
+  const s = statutDe(e);
+  if (s === null) return !estAnnulation(e) && (e instanceof TypeError || /connection|network|fetch/i.test(e?.message || ""));
+  return s === 429 || s >= 500;
+}
+function codeDe(e) {
+  const s = statutDe(e);
+  if (e instanceof NonConfigure) return "non_configure";
+  if (estAnnulation(e)) return "annule";
+  if (s === 429) return "quota";
+  if (s === 401 || s === 403 || s === 400 && /api.?key|credential/i.test(e?.message || "")) return "cle";
+  if (s === 400 && /credit/i.test(e?.message || "")) return "credit";
+  if (estSurcharge(e)) return "surcharge";
+  if (e instanceof SyntaxError) return "reponse_invalide";
+  if (s !== null && s >= 500) return "panne";
+  if (s === null && estIndisponible(e)) return "reseau";
+  return "autre";
+}
+function decrireErreur(fournisseur, e) {
+  const nom = LIBELLES[fournisseur] ?? fournisseur;
+  switch (codeDe(e)) {
+    case "non_configure":
+      return `${nom} : pas de cl\xE9 API.`;
+    case "annule":
+      return "R\xE9ponse interrompue.";
+    case "quota":
+      return fournisseur === "gemini" ? "Gemini : quota gratuit \xE9puis\xE9 pour l'instant." : `${nom} : trop de demandes ou cr\xE9dit \xE9puis\xE9.`;
+    case "cle":
+      return `${nom} : cl\xE9 refus\xE9e, v\xE9rifiez-la.`;
+    case "credit":
+      return `${nom} : cr\xE9dit API insuffisant.`;
+    case "surcharge":
+      return `${nom} : surcharg\xE9 pour le moment.`;
+    case "reponse_invalide":
+      return `${nom} : r\xE9ponse illisible.`;
+    case "panne":
+      return `${nom} : erreur ${statutDe(e)}.`;
+    case "reseau":
+      return `${nom} : pas de connexion.`;
+    default:
+      return `${nom} : ${e?.message || e}`;
+  }
+}
+function journalErreur(e) {
+  if (e instanceof NonConfigure) return "pas de cl\xE9 API";
+  const s = statutDe(e);
+  const brut = e instanceof Error ? e.message : String(e);
+  const quota = [];
+  for (const champ of ["quotaMetric", "quotaId", "quotaValue", "retryDelay"]) {
+    const valeurs = new Set([...brut.matchAll(new RegExp(`${champ}\\\\?"\\s*:\\s*\\\\?"([^"\\\\]{1,200})`, "g"))].map((m) => m[1]));
+    if (valeurs.size) quota.push(`${champ}=${[...valeurs].join(",")}`);
+  }
+  const msg = brut.replace(/\s+/g, " ").trim().slice(0, 700);
+  const texte = quota.length ? `[${quota.join(" ")}] ${msg}` : msg;
+  return s !== null ? `HTTP ${s} \u2014 ${texte}` : texte;
+}
+
+// src/json.js
+function extraireJson(texte) {
+  const debut = texte.indexOf("{");
+  if (debut === -1) throw new SyntaxError("Aucun JSON trouv\xE9 dans la r\xE9ponse.");
+  let profondeur = 0;
+  let dansChaine = false;
+  let echappe = false;
+  for (let i = debut; i < texte.length; i++) {
+    const c = texte[i];
+    if (dansChaine) {
+      if (echappe) echappe = false;
+      else if (c === "\\") echappe = true;
+      else if (c === '"') dansChaine = false;
+      continue;
+    }
+    if (c === '"') dansChaine = true;
+    else if (c === "{") profondeur++;
+    else if (c === "}" && --profondeur === 0) return JSON.parse(texte.slice(debut, i + 1));
+  }
+  throw new SyntaxError("JSON incomplet dans la r\xE9ponse.");
+}
+function analyserJson(texte) {
+  try {
+    return JSON.parse(texte);
+  } catch {
+    return extraireJson(texte);
+  }
+}
+
+// src/fournisseurs/claude.js
+var MODELE_CLAUDE = "claude-opus-5-5";
+function fournisseurClaude({ cle, modele = MODELE_CLAUDE, charger, navigateur = false, repliServeur = true }) {
+  let Anthropic = null;
+  return async function demanderClaude(req, { surTexte, annulation }) {
+    const apiKey = cle();
+    if (!apiKey) throw new NonConfigure("claude");
+    Anthropic ??= (await charger()).default;
+    const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: navigateur });
+    const premierUser = req.tours.findIndex((t) => t.role === "user");
+    const tours = premierUser === -1 ? req.tours : req.tours.slice(premierUser);
+    const params = {
+      model: modele,
+      max_tokens: req.maxJetons ?? 16e3,
+      thinking: { type: "adaptive" },
+      output_config: { effort: req.effort ?? "low" },
+      ...req.consignes ? { system: req.consignes } : {},
+      messages: tours.map((t) => t.role === "user" ? { role: "user", content: [
+        ...(t.images ?? []).map((im) => ({ type: "image", source: { type: "base64", media_type: im.type, data: im.donnees } })),
+        { type: "text", text: t.texte }
+      ] } : { role: "assistant", content: t.brut?.claude ?? t.texte })
+    };
+    const api = repliServeur ? client.beta.messages : client.messages;
+    const flux = api.stream(repliServeur ? { ...params, betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" } : params, { signal: annulation });
+    flux.on("text", (d) => surTexte(d));
+    const msg = await flux.finalMessage();
+    return { refuse: msg.stop_reason === "refusal", tronque: msg.stop_reason === "max_tokens", brut: { claude: msg.content } };
+  };
+}
+
+// src/fournisseurs/gemini.js
+var MODELE_GEMINI = "gemini-3.6-flash";
+var REFUS = ["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"];
+function fournisseurGemini({ cle, modele = MODELE_GEMINI, charger }) {
+  let sdk = null;
+  return async function demanderGemini(req, { surTexte, annulation }) {
+    const apiKey = cle();
+    if (!apiKey) throw new NonConfigure("gemini");
+    sdk ??= await charger();
+    const ai = new sdk.GoogleGenAI({ apiKey });
+    const flux = await ai.models.generateContentStream({
+      model: modele,
+      contents: req.tours.map((t) => ({
+        role: t.role === "user" ? "user" : "model",
+        parts: [...(t.images ?? []).map((im) => ({ inlineData: { mimeType: im.type, data: im.donnees } })), { text: t.texte }]
+      })),
+      config: {
+        ...req.consignes ? { systemInstruction: req.consignes } : {},
+        ...req.format === "json" ? { responseMimeType: "application/json" } : {},
+        ...req.temperature !== void 0 ? { temperature: req.temperature } : {},
+        ...annulation ? { abortSignal: annulation } : {}
+      }
+    });
+    let fin = null;
+    let bloque = false;
+    for await (const morceau of flux) {
+      if (morceau.promptFeedback?.blockReason) bloque = true;
+      fin = morceau.candidates?.[0]?.finishReason ?? fin;
+      const t = morceau.text;
+      if (t) surTexte(t);
+    }
+    return { refuse: bloque || REFUS.includes(fin), tronque: fin === "MAX_TOKENS" };
+  };
+}
+
+// src/index.js
+var MODELES = Object.freeze({ gemini: MODELE_GEMINI, claude: MODELE_CLAUDE });
+var MODES = Object.freeze({
+  AUTO: Object.freeze({ libelle: "Auto", aide: "Gemini (gratuit) d'abord ; Claude prend le relais quand le quota gratuit de Gemini est \xE9puis\xE9.", fournisseurs: ["gemini", "claude"] }),
+  GEMINI: Object.freeze({ libelle: "Gemini uniquement", aide: "Jamais payant ; s'arr\xEAte quand le quota gratuit est \xE9puis\xE9.", fournisseurs: ["gemini"] }),
+  CLAUDE: Object.freeze({ libelle: "Claude uniquement", aide: "Payant \xE0 l'usage (compte Anthropic), sans plafond quotidien.", fournisseurs: ["claude"] })
+});
+var estMode = (m) => typeof m === "string" && Object.hasOwn(MODES, m);
+var enFonction = (v) => typeof v === "function" ? v : () => v;
+var dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+function creerRouteurIA(options = {}) {
+  const cles = { gemini: enFonction(options.cles?.gemini ?? ""), claude: enFonction(options.cles?.claude ?? "") };
+  const lireMode = enFonction(options.mode ?? "AUTO");
+  const journal = options.journal ?? (() => {
+  });
+  const fournisseurs = {
+    gemini: fournisseurGemini({ cle: cles.gemini, modele: options.modeles?.gemini, charger: options.charger?.gemini ?? (() => import("@google/genai")) }),
+    claude: fournisseurClaude({
+      cle: cles.claude,
+      modele: options.modeles?.claude,
+      charger: options.charger?.claude ?? (() => import("@anthropic-ai/sdk")),
+      navigateur: options.navigateur ?? false,
+      repliServeur: options.repliServeur ?? true
+    }),
+    ...options.fournisseurs
+  };
+  async function ordre() {
+    const m = await lireMode();
+    return MODES[estMode(m) ? m : "AUTO"].fournisseurs;
+  }
+  async function demander(req) {
+    if (!Array.isArray(req?.tours) || !req.tours.length) throw new TypeError("demander : `tours` est obligatoire.");
+    const liste = await ordre();
+    const passes = [];
+    const echecs = [];
+    for (const [i, nom] of liste.entries()) {
+      const dernier = i === liste.length - 1;
+      for (let essai = 1; ; essai++) {
+        let texte = "";
+        try {
+          const r = await fournisseurs[nom](req, { annulation: req.annulation, surTexte: (d) => {
+            texte += d;
+            req.flux?.(d);
+          } });
+          if (!texte.trim() && !r.refuse) throw Object.assign(new SyntaxError("R\xE9ponse vide."), { vide: true });
+          const donnees = req.format === "json" && !r.refuse ? analyserJson(texte) : void 0;
+          if (passes.length) journal(`ia-routeur : r\xE9ponse de ${nom} apr\xE8s ${passes.map((p) => p.fournisseur).join(", ")}`);
+          return { texte, donnees, fournisseur: nom, refuse: Boolean(r.refuse), tronque: Boolean(r.tronque), passes, brut: r.brut };
+        } catch (e) {
+          if (texte) req.surReprise?.();
+          if (estAnnulation(e) || req.annulation?.aborted) throw new ErreurIA("R\xE9ponse interrompue.", { code: "annule", cause: e });
+          if (essai <= (req.essaisSurcharge ?? 1) && estSurcharge(e)) {
+            journal(`ia-routeur : ${nom} surcharg\xE9, nouvel essai (${essai})`);
+            await dormir(1200 * essai);
+            continue;
+          }
+          const message = decrireErreur(nom, e);
+          if (!dernier && estIndisponible(e)) {
+            if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${liste[i + 1]}`);
+            passes.push({ fournisseur: nom, code: codeDe(e), message });
+            echecs.push(e);
+            break;
+          }
+          const avant = echecs.find((x) => !(x instanceof NonConfigure));
+          const principal = avant ?? e;
+          if (avant) journal(`ia-routeur : ${nom} a \xE9chou\xE9 aussi (${journalErreur(e)})`);
+          const details = [...passes, { fournisseur: nom, code: codeDe(e), message }];
+          throw new ErreurIA(
+            details.filter((d) => d.code !== "non_configure" || details.length === 1).map((d) => d.message).join(" ") || message,
+            { code: codeDe(principal), statut: statutDe(principal), cause: principal, details }
+          );
+        }
+      }
+    }
+    throw new ErreurIA("Aucun moteur IA disponible.", { code: "non_configure" });
+  }
+  async function disponibles() {
+    return (await ordre()).filter((n) => Boolean(cles[n]?.()));
+  }
+  const statut = () => ({ gemini: Boolean(cles.gemini()), claude: Boolean(cles.claude()) });
+  return Object.freeze({ demander, disponibles, statut });
+}
+export {
+  ErreurIA,
+  LIBELLES,
+  MODELES,
+  MODES,
+  NonConfigure,
+  analyserJson,
+  codeDe,
+  creerRouteurIA,
+  decrireErreur,
+  estIndisponible,
+  estMode,
+  estSurcharge,
+  journalErreur
+};
