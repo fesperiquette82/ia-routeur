@@ -20,9 +20,9 @@ var statutDe = (e) => typeof e?.status === "number" ? e.status : typeof e?.statu
 var estAnnulation = (e) => e?.name === "AbortError" || /abort/i.test(e?.constructor?.name || "");
 var estSurcharge = (e) => [503, 529].includes(statutDe(e));
 function estIndisponible(e) {
-  if (e instanceof NonConfigure || e?.vide) return true;
+  if (e instanceof NonConfigure || e?.vide || e?.illisible) return true;
   const s = statutDe(e);
-  if (s === null) return !estAnnulation(e) && (e instanceof TypeError || /connection|network|fetch/i.test(e?.message || ""));
+  if (s === null) return !estAnnulation(e) && (e instanceof TypeError || /connection|network|fetch|timed? ?out|timeout/i.test(`${e?.name ?? ""} ${e?.constructor?.name ?? ""} ${e?.message ?? ""}`));
   return s === 429 || s >= 500;
 }
 function codeDe(e) {
@@ -180,7 +180,16 @@ var MODES = Object.freeze({
 });
 var estMode = (m) => typeof m === "string" && Object.hasOwn(MODES, m);
 var enFonction = (v) => typeof v === "function" ? v : () => v;
-var dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+var dormir = (ms, signal) => new Promise((r) => {
+  if (signal?.aborted) return r();
+  const fin = () => {
+    clearTimeout(t);
+    signal?.removeEventListener("abort", fin);
+    r();
+  };
+  const t = setTimeout(fin, ms);
+  signal?.addEventListener("abort", fin, { once: true });
+});
 function creerRouteurIA(options = {}) {
   const cles = { gemini: enFonction(options.cles?.gemini ?? ""), claude: enFonction(options.cles?.claude ?? "") };
   const lireMode = enFonction(options.mode ?? "AUTO");
@@ -216,7 +225,14 @@ function creerRouteurIA(options = {}) {
             req.flux?.(d);
           } });
           if (!texte.trim() && !r.refuse) throw Object.assign(new SyntaxError("R\xE9ponse vide."), { vide: true });
-          const donnees = req.format === "json" && !r.refuse ? analyserJson(texte) : void 0;
+          let donnees;
+          if (req.format === "json" && !r.refuse) {
+            try {
+              donnees = analyserJson(texte);
+            } catch (x) {
+              throw Object.assign(x, { illisible: true });
+            }
+          }
           if (passes.length) journal(`ia-routeur : r\xE9ponse de ${nom} apr\xE8s ${passes.map((p) => p.fournisseur).join(", ")}`);
           return { texte, donnees, fournisseur: nom, refuse: Boolean(r.refuse), tronque: Boolean(r.tronque), passes, brut: r.brut };
         } catch (e) {
@@ -224,7 +240,8 @@ function creerRouteurIA(options = {}) {
           if (estAnnulation(e) || req.annulation?.aborted) throw new ErreurIA("R\xE9ponse interrompue.", { code: "annule", cause: e });
           if (essai <= (req.essaisSurcharge ?? 1) && estSurcharge(e)) {
             journal(`ia-routeur : ${nom} surcharg\xE9, nouvel essai (${essai})`);
-            await dormir(1200 * essai);
+            await dormir(1200 * essai, req.annulation);
+            if (req.annulation?.aborted) throw new ErreurIA("R\xE9ponse interrompue.", { code: "annule", cause: e });
             continue;
           }
           const message = decrireErreur(nom, e);

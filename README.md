@@ -60,7 +60,7 @@ Autres exports : `MODES`, `MODELES`, `LIBELLES`, `estMode`, `codeDe`, `decrireEr
 ### Node (BibinoTag)
 
 ```bash
-npm install github:fesperiquette82/ia-routeur#v1.0.0 @google/genai @anthropic-ai/sdk
+npm install github:fesperiquette82/ia-routeur#v1.0.1 @google/genai @anthropic-ai/sdk
 ```
 
 ### Navigateur sans compilation (Douce Assiette)

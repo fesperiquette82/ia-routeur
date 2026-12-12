@@ -32,9 +32,9 @@ export const estAnnulation = (e) => e?.name === "AbortError" || /abort/i.test(e?
 export const estSurcharge = (e) => [503, 529].includes(statutDe(e));
 
 export function estIndisponible(e) {
-  if (e instanceof NonConfigure || e?.vide) return true; // une réponse vide : un autre fournisseur peut faire mieux
+  if (e instanceof NonConfigure || e?.vide || e?.illisible) return true; // réponse vide ou JSON illisible : un autre fournisseur peut faire mieux
   const s = statutDe(e);
-  if (s === null) return !estAnnulation(e) && (e instanceof TypeError || /connection|network|fetch/i.test(e?.message || ""));
+  if (s === null) return !estAnnulation(e) && (e instanceof TypeError || /connection|network|fetch|timed? ?out|timeout/i.test(`${e?.name ?? ""} ${e?.constructor?.name ?? ""} ${e?.message ?? ""}`));
   return s === 429 || s >= 500;
 }
 

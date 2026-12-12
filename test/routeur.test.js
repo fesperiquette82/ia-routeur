@@ -100,3 +100,35 @@ test("disponibles() et statut()", async () => {
   assert.deepEqual(ia.statut(), { gemini: false, claude: true });
   await assert.rejects(ia.demander({}), TypeError);
 });
+
+test("format JSON : réponse illisible, le relais prend la suite", async () => {
+  let reprises = 0;
+  const r = await routeur({ gemini: ok("{\"vin\": \"Chin"), claude: ok("{\"vin\": \"Chinon\"}") }).demander({ tours, format: "json", surReprise: () => reprises++ });
+  assert.equal(r.fournisseur, "claude");
+  assert.deepEqual(r.donnees, { vin: "Chinon" });
+  assert.equal(r.passes[0].code, "reponse_invalide");
+  assert.equal(reprises, 1);
+});
+
+test("format JSON : illisible partout, erreur reponse_invalide", async () => {
+  await assert.rejects(routeur({ gemini: ok("pas de json"), claude: ok("toujours pas") }).demander({ tours, format: "json" }),
+    (e) => e instanceof ErreurIA && e.code === "reponse_invalide" && e.details.length === 2);
+});
+
+test("délai dépassé (SDK Anthropic) : traité comme une panne réseau, relais", async () => {
+  class APIConnectionTimeoutError extends Error {}
+  const lent = async () => { throw new APIConnectionTimeoutError("Request timed out."); };
+  const r = await routeur({ gemini: lent, claude: ok("relais") }).demander({ tours });
+  assert.equal(r.fournisseur, "claude");
+  assert.equal(r.passes[0].code, "reseau");
+});
+
+test("annulation pendant la pause de surcharge : arrêt immédiat", async () => {
+  const ctrl = new AbortController();
+  let appels = 0;
+  const surcharge = async () => { appels++; setTimeout(() => ctrl.abort(), 20); throw err(503); };
+  const debut = Date.now();
+  await assert.rejects(routeur({ gemini: surcharge, claude: ok("non") }).demander({ tours, annulation: ctrl.signal }), (e) => e.code === "annule");
+  assert.ok(Date.now() - debut < 500, "la pause de 1,2 s n'est pas attendue");
+  assert.equal(appels, 1);
+});
