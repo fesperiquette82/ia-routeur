@@ -18,12 +18,14 @@ export class NonConfigure extends Error {
 
 /** Erreur finale du routeur : aucun fournisseur n'a pu répondre. */
 export class ErreurIA extends Error {
-  constructor(message, { code, statut = null, cause, details = [] } = {}) {
+  constructor(message, { code, statut = null, cause, details = [], reprise = null } = {}) {
     super(message, { cause });
     this.name = "ErreurIA";
     this.code = code;
     this.statut = statut;
     this.details = details;
+    /** Quota épuisé : heure (ms depuis 1970) à partir de laquelle le fournisseur devrait répondre de nouveau. */
+    this.reprise = reprise;
   }
 }
 
@@ -59,7 +61,10 @@ export function decrireErreur(fournisseur, e) {
   switch (codeDe(e)) {
     case "non_configure": return `${nom} : pas de clé API.`;
     case "annule": return "Réponse interrompue.";
-    case "quota": return fournisseur === "gemini" ? "Gemini : quota gratuit épuisé pour l'instant." : `${nom} : trop de demandes ou crédit épuisé.`;
+    case "quota": {
+      const retour = typeof e?.reprise === "number" ? ` Retour prévu vers ${new Date(e.reprise).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}.` : "";
+      return (fournisseur === "gemini" ? "Gemini : quota gratuit épuisé pour l'instant." : `${nom} : trop de demandes ou crédit épuisé.`) + retour;
+    }
     case "cle": return `${nom} : clé refusée, vérifiez-la.`;
     case "credit": return `${nom} : crédit API insuffisant.`;
     case "surcharge": return `${nom} : surchargé pour le moment.`;
@@ -70,16 +75,23 @@ export function decrireErreur(fournisseur, e) {
   }
 }
 
+/** Champs de quota que Gemini glisse dans le message d'erreur (quotaId, retryDelay…), dédoublonnés. */
+export function champsQuota(e) {
+  const brut = e instanceof Error ? e.message : String(e ?? "");
+  const champs = {};
+  for (const champ of ["quotaMetric", "quotaId", "quotaValue", "retryDelay"]) {
+    const valeurs = new Set([...brut.matchAll(new RegExp(`${champ}\\\\?"\\s*:\\s*\\\\?"([^"\\\\]{1,200})`, "g"))].map((m) => m[1]));
+    if (valeurs.size) champs[champ] = [...valeurs];
+  }
+  return champs;
+}
+
 /** Une ligne pour les journaux : statut et début du message, détails de quota d'abord (Gemini les met tout au bout). */
 export function journalErreur(e) {
   if (e instanceof NonConfigure) return "pas de clé API";
   const s = statutDe(e);
   const brut = e instanceof Error ? e.message : String(e);
-  const quota = [];
-  for (const champ of ["quotaMetric", "quotaId", "quotaValue", "retryDelay"]) {
-    const valeurs = new Set([...brut.matchAll(new RegExp(`${champ}\\\\?"\\s*:\\s*\\\\?"([^"\\\\]{1,200})`, "g"))].map((m) => m[1]));
-    if (valeurs.size) quota.push(`${champ}=${[...valeurs].join(",")}`);
-  }
+  const quota = Object.entries(champsQuota(e)).map(([champ, v]) => `${champ}=${v.join(",")}`);
   const msg = brut.replace(/\s+/g, " ").trim().slice(0, 700);
   const texte = quota.length ? `[${quota.join(" ")}] ${msg}` : msg;
   return s !== null ? `HTTP ${s} — ${texte}` : texte;

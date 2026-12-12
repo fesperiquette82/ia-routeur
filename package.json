@@ -1,6 +1,6 @@
 {
   "name": "ia-routeur",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Routeur d'IA commun : Gemini (offre gratuite) puis Claude en relais, avec une interface stable. Navigateur et Node.",
   "type": "module",
   "exports": {

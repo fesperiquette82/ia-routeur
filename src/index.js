@@ -9,6 +9,7 @@
 // sans changer de version majeure.
 import { ErreurIA, NonConfigure, LIBELLES, codeDe, decrireErreur, estAnnulation, estIndisponible, estSurcharge, journalErreur, statutDe } from "./erreurs.js";
 import { analyserJson } from "./json.js";
+import { dureePause } from "./quota.js";
 import { fournisseurClaude, MODELE_CLAUDE } from "./fournisseurs/claude.js";
 import { fournisseurGemini, MODELE_GEMINI } from "./fournisseurs/gemini.js";
 
@@ -20,6 +21,8 @@ export const MODES = Object.freeze({
   CLAUDE: Object.freeze({ libelle: "Claude uniquement", aide: "Payant à l'usage (compte Anthropic), sans plafond quotidien.", fournisseurs: ["claude"] }),
 });
 export const estMode = (m) => typeof m === "string" && Object.hasOwn(MODES, m);
+/** Fournisseurs facturés à l'usage (la clé API Claude n'est pas couverte par un abonnement claude.ai). */
+export const PAYANTS = Object.freeze(["claude"]);
 
 const enFonction = (v) => (typeof v === "function" ? v : () => v);
 // Pause interrompue dès que la demande est annulée.
@@ -39,6 +42,8 @@ const dormir = (ms, signal) => new Promise((r) => {
  * @param {{gemini?: () => Promise<any>, claude?: () => Promise<any>}} [options.charger]  chargement des SDK (navigateur sans compilation)
  * @param {boolean} [options.navigateur=false]  appel direct depuis un navigateur (clé de l'utilisateur)
  * @param {boolean} [options.repliServeur=true]  repli de Claude sur un autre modèle en cas de refus (paramètre `fallbacks`)
+ * @param {boolean|(() => boolean)} [options.payant=true]  false : aucun fournisseur payant (PAYANTS) n'est jamais appelé, quel que soit le mode
+ * @param {boolean} [options.memoireQuota=true]  après un quota épuisé (429), ne plus solliciter ce fournisseur avant l'heure de reprise
  * @param {(message: string) => void} [options.journal]  journal des bascules (ex. console.warn)
  * @param {object} [options.fournisseurs]  implémentations de remplacement (tests)
  */
@@ -46,6 +51,10 @@ export function creerRouteurIA(options = {}) {
   const cles = { gemini: enFonction(options.cles?.gemini ?? ""), claude: enFonction(options.cles?.claude ?? "") };
   const lireMode = enFonction(options.mode ?? "AUTO");
   const journal = options.journal ?? (() => {});
+  const lirePayant = enFonction(options.payant ?? true);
+  const autorise = (nom) => lirePayant() !== false || !PAYANTS.includes(nom);
+  const memoireQuota = options.memoireQuota ?? true;
+  const reprises = {}; // fournisseur -> heure de reprise (ms) après un quota épuisé
   const fournisseurs = {
     gemini: fournisseurGemini({ cle: cles.gemini, modele: options.modeles?.gemini, charger: options.charger?.gemini ?? (() => import("@google/genai")) }),
     claude: fournisseurClaude({ cle: cles.claude, modele: options.modeles?.claude, charger: options.charger?.claude ?? (() => import("@anthropic-ai/sdk")),
@@ -55,7 +64,7 @@ export function creerRouteurIA(options = {}) {
 
   async function ordre() {
     const m = await lireMode();
-    return MODES[estMode(m) ? m : "AUTO"].fournisseurs;
+    return MODES[estMode(m) ? m : "AUTO"].fournisseurs.filter(autorise);
   }
 
   /**
@@ -75,6 +84,9 @@ export function creerRouteurIA(options = {}) {
   async function demander(req) {
     if (!Array.isArray(req?.tours) || !req.tours.length) throw new TypeError("demander : `tours` est obligatoire.");
     const liste = await ordre();
+    if (!liste.length) {
+      throw new ErreurIA("Ce mode n'utilise que des fournisseurs payants, désactivés ici (payant: false).", { code: "non_configure" });
+    }
     const passes = [];
     const echecs = [];
     for (const [i, nom] of liste.entries()) {
@@ -82,6 +94,10 @@ export function creerRouteurIA(options = {}) {
       for (let essai = 1; ; essai++) {
         let texte = "";
         try {
+          if (reprises[nom] > Date.now()) {
+            // Quota épuisé récemment : inutile d'attendre un nouveau refus.
+            throw Object.assign(new Error(`${nom} : quota épuisé, en pause.`), { status: 429, reprise: reprises[nom], enPause: true });
+          }
           const r = await fournisseurs[nom](req, { annulation: req.annulation, surTexte: (d) => { texte += d; req.flux?.(d); } });
           if (!texte.trim() && !r.refuse) throw Object.assign(new SyntaxError("Réponse vide."), { vide: true });
           let donnees;
@@ -93,6 +109,10 @@ export function creerRouteurIA(options = {}) {
           return { texte, donnees, fournisseur: nom, refuse: Boolean(r.refuse), tronque: Boolean(r.tronque), passes, brut: r.brut };
         } catch (e) {
           if (texte) req.surReprise?.();
+          if (memoireQuota && statutDe(e) === 429 && !e?.enPause) {
+            reprises[nom] = Date.now() + dureePause(e);
+            try { e.reprise = reprises[nom]; } catch { /* erreur gelée : tant pis pour l'heure dans le message */ }
+          }
           if (estAnnulation(e) || req.annulation?.aborted) throw new ErreurIA("Réponse interrompue.", { code: "annule", cause: e });
           if (essai <= (req.essaisSurcharge ?? 1) && estSurcharge(e)) {
             journal(`ia-routeur : ${nom} surchargé, nouvel essai (${essai})`);
@@ -102,7 +122,8 @@ export function creerRouteurIA(options = {}) {
           }
           const message = decrireErreur(nom, e);
           if (!dernier && estIndisponible(e)) {
-            if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${liste[i + 1]}`);
+            if (e?.enPause) journal(`ia-routeur : ${nom} en pause (quota épuisé), relais par ${liste[i + 1]}`);
+            else if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${liste[i + 1]}`);
             passes.push({ fournisseur: nom, code: codeDe(e), message });
             echecs.push(e);
             break;
@@ -114,7 +135,8 @@ export function creerRouteurIA(options = {}) {
           if (avant) journal(`ia-routeur : ${nom} a échoué aussi (${journalErreur(e)})`);
           const details = [...passes, { fournisseur: nom, code: codeDe(e), message }];
           throw new ErreurIA(details.filter((d) => d.code !== "non_configure" || details.length === 1).map((d) => d.message).join(" ") || message,
-            { code: codeDe(principal), statut: statutDe(principal), cause: principal, details });
+            { code: codeDe(principal), statut: statutDe(principal), cause: principal, details,
+              reprise: typeof principal?.reprise === "number" ? principal.reprise : null });
         }
       }
     }
@@ -126,8 +148,8 @@ export function creerRouteurIA(options = {}) {
     return (await ordre()).filter((n) => Boolean(cles[n]?.()));
   }
 
-  /** Quelles clés sont présentes (pour l'écran de réglages). */
-  const statut = () => ({ gemini: Boolean(cles.gemini()), claude: Boolean(cles.claude()) });
+  /** Quels fournisseurs sont utilisables : clé présente et, pour un payant, autorisé (pour l'écran de réglages). */
+  const statut = () => ({ gemini: autorise("gemini") && Boolean(cles.gemini()), claude: autorise("claude") && Boolean(cles.claude()) });
 
   return Object.freeze({ demander, disponibles, statut });
 }
