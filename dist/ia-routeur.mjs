@@ -1,5 +1,6 @@
 // src/erreurs.js
-var LIBELLES = { gemini: "Gemini", claude: "Claude" };
+var LIBELLES = { gemini: "Gemini", mistral: "Mistral", claude: "Claude" };
+var GRATUITS = ["gemini", "mistral"];
 var NonConfigure = class extends Error {
   constructor(fournisseur) {
     super(`${LIBELLES[fournisseur] ?? fournisseur} : pas de cl\xE9 API.`);
@@ -8,15 +9,19 @@ var NonConfigure = class extends Error {
   }
 };
 var ErreurIA = class extends Error {
-  constructor(message, { code, statut = null, cause, details = [] } = {}) {
+  constructor(message, { code, statut = null, cause, details = [], reprise = null } = {}) {
     super(message, { cause });
     this.name = "ErreurIA";
     this.code = code;
     this.statut = statut;
     this.details = details;
+    this.reprise = reprise;
   }
 };
-var statutDe = (e) => typeof e?.status === "number" ? e.status : typeof e?.statut === "number" ? e.statut : null;
+var statutDe = (e) => {
+  for (const champ of ["status", "statusCode", "statut"]) if (typeof e?.[champ] === "number") return e[champ];
+  return null;
+};
 var estAnnulation = (e) => e?.name === "AbortError" || /abort/i.test(e?.constructor?.name || "");
 var estSurcharge = (e) => [503, 529].includes(statutDe(e));
 function estIndisponible(e) {
@@ -45,8 +50,10 @@ function decrireErreur(fournisseur, e) {
       return `${nom} : pas de cl\xE9 API.`;
     case "annule":
       return "R\xE9ponse interrompue.";
-    case "quota":
-      return fournisseur === "gemini" ? "Gemini : quota gratuit \xE9puis\xE9 pour l'instant." : `${nom} : trop de demandes ou cr\xE9dit \xE9puis\xE9.`;
+    case "quota": {
+      const retour = typeof e?.reprise === "number" ? ` Retour pr\xE9vu vers ${new Date(e.reprise).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}.` : "";
+      return (GRATUITS.includes(fournisseur) ? `${nom} : quota gratuit \xE9puis\xE9 pour l'instant.` : `${nom} : trop de demandes ou cr\xE9dit \xE9puis\xE9.`) + retour;
+    }
     case "cle":
       return `${nom} : cl\xE9 refus\xE9e, v\xE9rifiez-la.`;
     case "credit":
@@ -63,15 +70,20 @@ function decrireErreur(fournisseur, e) {
       return `${nom} : ${e?.message || e}`;
   }
 }
+function champsQuota(e) {
+  const brut = e instanceof Error ? e.message : String(e ?? "");
+  const champs = {};
+  for (const champ of ["quotaMetric", "quotaId", "quotaValue", "retryDelay"]) {
+    const valeurs = new Set([...brut.matchAll(new RegExp(`${champ}\\\\?"\\s*:\\s*\\\\?"([^"\\\\]{1,200})`, "g"))].map((m) => m[1]));
+    if (valeurs.size) champs[champ] = [...valeurs];
+  }
+  return champs;
+}
 function journalErreur(e) {
   if (e instanceof NonConfigure) return "pas de cl\xE9 API";
   const s = statutDe(e);
   const brut = e instanceof Error ? e.message : String(e);
-  const quota = [];
-  for (const champ of ["quotaMetric", "quotaId", "quotaValue", "retryDelay"]) {
-    const valeurs = new Set([...brut.matchAll(new RegExp(`${champ}\\\\?"\\s*:\\s*\\\\?"([^"\\\\]{1,200})`, "g"))].map((m) => m[1]));
-    if (valeurs.size) quota.push(`${champ}=${[...valeurs].join(",")}`);
-  }
+  const quota = Object.entries(champsQuota(e)).map(([champ, v]) => `${champ}=${v.join(",")}`);
   const msg = brut.replace(/\s+/g, " ").trim().slice(0, 700);
   const texte = quota.length ? `[${quota.join(" ")}] ${msg}` : msg;
   return s !== null ? `HTTP ${s} \u2014 ${texte}` : texte;
@@ -104,6 +116,31 @@ function analyserJson(texte) {
   } catch {
     return extraireJson(texte);
   }
+}
+
+// src/quota.js
+var PAUSE_PAR_DEFAUT = 6e4;
+var PAUSE_MAX = 25 * 36e5;
+function jusquAMinuitPacifique(maintenant = Date.now()) {
+  const parties = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hourCycle: "h23",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric"
+  }).formatToParts(new Date(maintenant)).map((p) => [p.type, Number(p.value)]));
+  const ecoule = ((parties.hour * 60 + parties.minute) * 60 + parties.second) * 1e3;
+  return 864e5 - ecoule;
+}
+function dureePause(e, maintenant = Date.now()) {
+  const champs = champsQuota(e);
+  let ms = 0;
+  const delai = champs.retryDelay?.map((v) => parseFloat(v)).find((n) => Number.isFinite(n));
+  if (delai !== void 0) ms = delai * 1e3;
+  const entete = Number(e?.headers?.get?.("retry-after"));
+  if (Number.isFinite(entete) && entete > 0) ms = Math.max(ms, entete * 1e3);
+  if (champs.quotaId?.some((q) => /per.?day/i.test(q))) ms = Math.max(ms, jusquAMinuitPacifique(maintenant));
+  return Math.min(ms || PAUSE_PAR_DEFAUT, PAUSE_MAX);
 }
 
 // src/fournisseurs/claude.js
@@ -171,14 +208,49 @@ function fournisseurGemini({ cle, modele = MODELE_GEMINI, charger }) {
   };
 }
 
+// src/fournisseurs/mistral.js
+var MODELE_MISTRAL = "mistral-small-latest";
+var texteDe = (contenu) => typeof contenu === "string" ? contenu : Array.isArray(contenu) ? contenu.filter((b) => b?.type === "text").map((b) => b.text ?? "").join("") : "";
+function fournisseurMistral({ cle, modele = MODELE_MISTRAL, charger }) {
+  let Mistral = null;
+  return async function demanderMistral(req, { surTexte, annulation }) {
+    const apiKey = cle();
+    if (!apiKey) throw new NonConfigure("mistral");
+    Mistral ??= (await charger()).Mistral;
+    const client = new Mistral({ apiKey });
+    const messages = [
+      ...req.consignes ? [{ role: "system", content: req.consignes }] : [],
+      ...req.tours.map((t) => t.role === "user" && t.images?.length ? { role: "user", content: [
+        ...t.images.map((im) => ({ type: "image_url", imageUrl: `data:${im.type};base64,${im.donnees}` })),
+        { type: "text", text: t.texte }
+      ] } : { role: t.role === "user" ? "user" : "assistant", content: t.texte })
+    ];
+    const flux = await client.chat.stream({
+      model: modele,
+      messages,
+      ...req.format === "json" ? { responseFormat: { type: "json_object" } } : {},
+      ...req.temperature !== void 0 ? { temperature: req.temperature } : {}
+    }, annulation ? { fetchOptions: { signal: annulation } } : void 0);
+    let fin = null;
+    for await (const evenement of flux) {
+      const choix = evenement.data?.choices?.[0];
+      fin = choix?.finishReason ?? fin;
+      const t = texteDe(choix?.delta?.content);
+      if (t) surTexte(t);
+    }
+    return { refuse: false, tronque: fin === "length" || fin === "model_length" };
+  };
+}
+
 // src/index.js
-var MODELES = Object.freeze({ gemini: MODELE_GEMINI, claude: MODELE_CLAUDE });
+var MODELES = Object.freeze({ gemini: MODELE_GEMINI, mistral: MODELE_MISTRAL, claude: MODELE_CLAUDE });
 var MODES = Object.freeze({
-  AUTO: Object.freeze({ libelle: "Auto", aide: "Gemini (gratuit) d'abord ; Claude prend le relais quand le quota gratuit de Gemini est \xE9puis\xE9.", fournisseurs: ["gemini", "claude"] }),
+  AUTO: Object.freeze({ libelle: "Auto", aide: "Gemini puis Mistral (gratuits) ; Claude (payant) prend le relais quand leurs quotas gratuits sont \xE9puis\xE9s.", fournisseurs: ["gemini", "mistral", "claude"] }),
   GEMINI: Object.freeze({ libelle: "Gemini uniquement", aide: "Jamais payant ; s'arr\xEAte quand le quota gratuit est \xE9puis\xE9.", fournisseurs: ["gemini"] }),
   CLAUDE: Object.freeze({ libelle: "Claude uniquement", aide: "Payant \xE0 l'usage (compte Anthropic), sans plafond quotidien.", fournisseurs: ["claude"] })
 });
 var estMode = (m) => typeof m === "string" && Object.hasOwn(MODES, m);
+var PAYANTS = Object.freeze(["claude"]);
 var enFonction = (v) => typeof v === "function" ? v : () => v;
 var dormir = (ms, signal) => new Promise((r) => {
   if (signal?.aborted) return r();
@@ -191,12 +263,17 @@ var dormir = (ms, signal) => new Promise((r) => {
   signal?.addEventListener("abort", fin, { once: true });
 });
 function creerRouteurIA(options = {}) {
-  const cles = { gemini: enFonction(options.cles?.gemini ?? ""), claude: enFonction(options.cles?.claude ?? "") };
+  const cles = { gemini: enFonction(options.cles?.gemini ?? ""), mistral: enFonction(options.cles?.mistral ?? ""), claude: enFonction(options.cles?.claude ?? "") };
   const lireMode = enFonction(options.mode ?? "AUTO");
   const journal = options.journal ?? (() => {
   });
+  const lirePayant = enFonction(options.payant ?? true);
+  const autorise = (nom) => lirePayant() !== false || !PAYANTS.includes(nom);
+  const memoireQuota = options.memoireQuota ?? true;
+  const reprises = {};
   const fournisseurs = {
     gemini: fournisseurGemini({ cle: cles.gemini, modele: options.modeles?.gemini, charger: options.charger?.gemini ?? (() => import("@google/genai")) }),
+    mistral: fournisseurMistral({ cle: cles.mistral, modele: options.modeles?.mistral, charger: options.charger?.mistral ?? (() => import("@mistralai/mistralai")) }),
     claude: fournisseurClaude({
       cle: cles.claude,
       modele: options.modeles?.claude,
@@ -208,11 +285,14 @@ function creerRouteurIA(options = {}) {
   };
   async function ordre() {
     const m = await lireMode();
-    return MODES[estMode(m) ? m : "AUTO"].fournisseurs;
+    return MODES[estMode(m) ? m : "AUTO"].fournisseurs.filter(autorise);
   }
   async function demander(req) {
     if (!Array.isArray(req?.tours) || !req.tours.length) throw new TypeError("demander : `tours` est obligatoire.");
     const liste = await ordre();
+    if (!liste.length) {
+      throw new ErreurIA("Ce mode n'utilise que des fournisseurs payants, d\xE9sactiv\xE9s ici (payant: false).", { code: "non_configure" });
+    }
     const passes = [];
     const echecs = [];
     for (const [i, nom] of liste.entries()) {
@@ -220,6 +300,9 @@ function creerRouteurIA(options = {}) {
       for (let essai = 1; ; essai++) {
         let texte = "";
         try {
+          if (reprises[nom] > Date.now()) {
+            throw Object.assign(new Error(`${nom} : quota \xE9puis\xE9, en pause.`), { status: 429, reprise: reprises[nom], enPause: true });
+          }
           const r = await fournisseurs[nom](req, { annulation: req.annulation, surTexte: (d) => {
             texte += d;
             req.flux?.(d);
@@ -237,6 +320,13 @@ function creerRouteurIA(options = {}) {
           return { texte, donnees, fournisseur: nom, refuse: Boolean(r.refuse), tronque: Boolean(r.tronque), passes, brut: r.brut };
         } catch (e) {
           if (texte) req.surReprise?.();
+          if (memoireQuota && statutDe(e) === 429 && !e?.enPause) {
+            reprises[nom] = Date.now() + dureePause(e);
+            try {
+              e.reprise = reprises[nom];
+            } catch {
+            }
+          }
           if (estAnnulation(e) || req.annulation?.aborted) throw new ErreurIA("R\xE9ponse interrompue.", { code: "annule", cause: e });
           if (essai <= (req.essaisSurcharge ?? 1) && estSurcharge(e)) {
             journal(`ia-routeur : ${nom} surcharg\xE9, nouvel essai (${essai})`);
@@ -245,9 +335,11 @@ function creerRouteurIA(options = {}) {
             continue;
           }
           const message = decrireErreur(nom, e);
+          const suivant = liste.slice(i + 1).find((n) => cles[n]?.()) ?? liste[i + 1];
           if (!dernier && estIndisponible(e)) {
-            if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${liste[i + 1]}`);
-            passes.push({ fournisseur: nom, code: codeDe(e), message });
+            if (e?.enPause) journal(`ia-routeur : ${nom} en pause (quota \xE9puis\xE9), relais par ${suivant}`);
+            else if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${suivant}`);
+            if (!(e instanceof NonConfigure)) passes.push({ fournisseur: nom, code: codeDe(e), message });
             echecs.push(e);
             break;
           }
@@ -257,7 +349,13 @@ function creerRouteurIA(options = {}) {
           const details = [...passes, { fournisseur: nom, code: codeDe(e), message }];
           throw new ErreurIA(
             details.filter((d) => d.code !== "non_configure" || details.length === 1).map((d) => d.message).join(" ") || message,
-            { code: codeDe(principal), statut: statutDe(principal), cause: principal, details }
+            {
+              code: codeDe(principal),
+              statut: statutDe(principal),
+              cause: principal,
+              details,
+              reprise: typeof principal?.reprise === "number" ? principal.reprise : null
+            }
           );
         }
       }
@@ -267,7 +365,7 @@ function creerRouteurIA(options = {}) {
   async function disponibles() {
     return (await ordre()).filter((n) => Boolean(cles[n]?.()));
   }
-  const statut = () => ({ gemini: Boolean(cles.gemini()), claude: Boolean(cles.claude()) });
+  const statut = () => Object.fromEntries(["gemini", "mistral", "claude"].map((n) => [n, autorise(n) && Boolean(cles[n]())]));
   return Object.freeze({ demander, disponibles, statut });
 }
 export {
@@ -276,6 +374,7 @@ export {
   MODELES,
   MODES,
   NonConfigure,
+  PAYANTS,
   analyserJson,
   codeDe,
   creerRouteurIA,

@@ -97,7 +97,7 @@ test("refus : signalé, pas d'erreur", async () => {
 test("disponibles() et statut()", async () => {
   const ia = creerRouteurIA({ cles: { gemini: () => "", claude: "c" } });
   assert.deepEqual(await ia.disponibles(), ["claude"]);
-  assert.deepEqual(ia.statut(), { gemini: false, claude: true });
+  assert.deepEqual(ia.statut(), { gemini: false, mistral: false, claude: true });
   await assert.rejects(ia.demander({}), TypeError);
 });
 

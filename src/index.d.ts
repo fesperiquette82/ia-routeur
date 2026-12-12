@@ -1,4 +1,4 @@
-export type Fournisseur = "gemini" | "claude";
+export type Fournisseur = "gemini" | "mistral" | "claude";
 export type Mode = "AUTO" | "GEMINI" | "CLAUDE";
 export type CodeErreur = "non_configure" | "annule" | "quota" | "cle" | "credit" | "surcharge" | "reponse_invalide" | "panne" | "reseau" | "autre";
 
@@ -28,12 +28,16 @@ export interface Reponse<T = unknown> {
   brut?: unknown;
 }
 export interface OptionsRouteur {
-  cles: { gemini?: string | (() => string); claude?: string | (() => string) };
+  cles: { gemini?: string | (() => string); mistral?: string | (() => string); claude?: string | (() => string) };
   mode?: Mode | string | (() => Mode | string | Promise<Mode | string>);
-  modeles?: { gemini?: string; claude?: string };
-  charger?: { gemini?: () => Promise<unknown>; claude?: () => Promise<unknown> };
+  modeles?: { gemini?: string; mistral?: string; claude?: string };
+  charger?: { gemini?: () => Promise<unknown>; mistral?: () => Promise<unknown>; claude?: () => Promise<unknown> };
   navigateur?: boolean;
   repliServeur?: boolean;
+  /** false : aucun fournisseur payant (voir PAYANTS) n'est jamais appelé, quel que soit le mode. Défaut : true. */
+  payant?: boolean | (() => boolean);
+  /** Après un quota épuisé (429), ne plus solliciter ce fournisseur avant l'heure de reprise. Défaut : true. */
+  memoireQuota?: boolean;
   journal?: (message: string) => void;
   fournisseurs?: Partial<Record<Fournisseur, (req: Demande, ctx: { surTexte: (d: string) => void; annulation?: AbortSignal }) => Promise<{ refuse?: boolean; tronque?: boolean; brut?: unknown }>>>;
 }
@@ -45,9 +49,17 @@ export interface Routeur {
 export declare function creerRouteurIA(options: OptionsRouteur): Routeur;
 export declare const MODES: Readonly<Record<Mode, { libelle: string; aide: string; fournisseurs: Fournisseur[] }>>;
 export declare const MODELES: Readonly<Record<Fournisseur, string>>;
+export declare const PAYANTS: readonly Fournisseur[];
 export declare const LIBELLES: Record<Fournisseur, string>;
 export declare function estMode(m: unknown): m is Mode;
-export declare class ErreurIA extends Error { code: CodeErreur; statut: number | null; details: Passe[]; cause?: unknown }
+export declare class ErreurIA extends Error {
+  code: CodeErreur;
+  statut: number | null;
+  details: Passe[];
+  cause?: unknown;
+  /** Quota épuisé : heure (ms depuis 1970) à partir de laquelle le fournisseur devrait répondre de nouveau, sinon null. */
+  reprise: number | null;
+}
 export declare class NonConfigure extends Error { fournisseur: Fournisseur }
 export declare function codeDe(e: unknown): CodeErreur;
 export declare function decrireErreur(fournisseur: Fournisseur, e: unknown): string;

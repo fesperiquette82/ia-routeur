@@ -5,6 +5,20 @@ Numérotation sémantique : `MAJEUR.MINEUR.CORRECTIF`.
 - Mineure (1.x.0) : ajout (option, export, fournisseur, modèle par défaut) ; rien n'est retiré ni renommé.
 - Majeure (x.0.0) : changement d'interface ; les applications migrent quand elles le décident.
 
+## 1.1.0 — 2026-12-12
+
+Ajouts, sans rien retirer ni renommer.
+- Nouveau fournisseur **Mistral** (offre gratuite « Experiment », modèle par défaut `mistral-small-latest`, images et
+  mode JSON) : en AUTO, il prend le relais de Gemini avant Claude. Clé `cles.mistral`, SDK `@mistralai/mistralai`
+  (dépendance facultative, `charger.mistral` dans le navigateur). Sans clé Mistral, rien ne change.
+- Un fournisseur sans clé n'apparaît plus dans `passes` (il est ignoré sans bruit) ; `statut()` renvoie aussi `mistral`.
+- Option `payant` (défaut `true`) : `payant: false` garantit qu'aucun fournisseur payant (nouvel export `PAYANTS`,
+  aujourd'hui Claude) n'est appelé, quel que soit le mode ; `statut()` le reflète.
+- Mémoire du quota épuisé (option `memoireQuota`, défaut `true`) : après un 429, le fournisseur n'est plus sollicité avant
+  l'heure de reprise (délai annoncé, ou minuit heure du Pacifique pour un quota quotidien de Gemini). En AUTO, relais direct ;
+  sinon, erreur `quota` immédiate.
+- `ErreurIA.reprise` : heure de reprise quand le quota est épuisé ; le message indique « Retour prévu vers HH:MM ».
+
 ## 1.0.1 — 2026-12-12
 
 Corrections, sans changement d'interface.
