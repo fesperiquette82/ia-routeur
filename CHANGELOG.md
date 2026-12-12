@@ -5,6 +5,14 @@ Numérotation sémantique : `MAJEUR.MINEUR.CORRECTIF`.
 - Mineure (1.x.0) : ajout (option, export, fournisseur, modèle par défaut) ; rien n'est retiré ni renommé.
 - Majeure (x.0.0) : changement d'interface ; les applications migrent quand elles le décident.
 
+## 1.0.1 — 2026-12-12
+
+Corrections, sans changement d'interface.
+- `format: "json"` : une réponse JSON illisible ou tronquée passe au fournisseur suivant (code `reponse_invalide`)
+  au lieu d'arrêter la demande.
+- Délai de réponse dépassé (ex. `APIConnectionTimeoutError` du SDK Anthropic) : classé `reseau`, donc relais.
+- Annulation pendant la pause qui suit une surcharge : prise en compte tout de suite, sans attendre la fin de la pause.
+
 ## 1.0.0 — 2026-12-11
 
 Première version, extraite de BibinoTag (`server/src/services/ai.ts`) et de Douce Assiette (`js/ai.js`).

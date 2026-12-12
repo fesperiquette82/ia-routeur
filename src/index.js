@@ -22,7 +22,13 @@ export const MODES = Object.freeze({
 export const estMode = (m) => typeof m === "string" && Object.hasOwn(MODES, m);
 
 const enFonction = (v) => (typeof v === "function" ? v : () => v);
-const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+// Pause interrompue dès que la demande est annulée.
+const dormir = (ms, signal) => new Promise((r) => {
+  if (signal?.aborted) return r();
+  const fin = () => { clearTimeout(t); signal?.removeEventListener("abort", fin); r(); };
+  const t = setTimeout(fin, ms);
+  signal?.addEventListener("abort", fin, { once: true });
+});
 
 /**
  * Crée un routeur.
@@ -78,7 +84,11 @@ export function creerRouteurIA(options = {}) {
         try {
           const r = await fournisseurs[nom](req, { annulation: req.annulation, surTexte: (d) => { texte += d; req.flux?.(d); } });
           if (!texte.trim() && !r.refuse) throw Object.assign(new SyntaxError("Réponse vide."), { vide: true });
-          const donnees = req.format === "json" && !r.refuse ? analyserJson(texte) : undefined;
+          let donnees;
+          if (req.format === "json" && !r.refuse) {
+            // JSON illisible ou tronqué : un autre fournisseur peut faire mieux.
+            try { donnees = analyserJson(texte); } catch (x) { throw Object.assign(x, { illisible: true }); }
+          }
           if (passes.length) journal(`ia-routeur : réponse de ${nom} après ${passes.map((p) => p.fournisseur).join(", ")}`);
           return { texte, donnees, fournisseur: nom, refuse: Boolean(r.refuse), tronque: Boolean(r.tronque), passes, brut: r.brut };
         } catch (e) {
@@ -86,7 +96,8 @@ export function creerRouteurIA(options = {}) {
           if (estAnnulation(e) || req.annulation?.aborted) throw new ErreurIA("Réponse interrompue.", { code: "annule", cause: e });
           if (essai <= (req.essaisSurcharge ?? 1) && estSurcharge(e)) {
             journal(`ia-routeur : ${nom} surchargé, nouvel essai (${essai})`);
-            await dormir(1200 * essai);
+            await dormir(1200 * essai, req.annulation);
+            if (req.annulation?.aborted) throw new ErreurIA("Réponse interrompue.", { code: "annule", cause: e });
             continue;
           }
           const message = decrireErreur(nom, e);
