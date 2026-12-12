@@ -8,6 +8,10 @@ Numérotation sémantique : `MAJEUR.MINEUR.CORRECTIF`.
 ## 1.1.0 — 2026-12-12
 
 Ajouts, sans rien retirer ni renommer.
+- Nouveau fournisseur **Mistral** (offre gratuite « Experiment », modèle par défaut `mistral-small-latest`, images et
+  mode JSON) : en AUTO, il prend le relais de Gemini avant Claude. Clé `cles.mistral`, SDK `@mistralai/mistralai`
+  (dépendance facultative, `charger.mistral` dans le navigateur). Sans clé Mistral, rien ne change.
+- Un fournisseur sans clé n'apparaît plus dans `passes` (il est ignoré sans bruit) ; `statut()` renvoie aussi `mistral`.
 - Option `payant` (défaut `true`) : `payant: false` garantit qu'aucun fournisseur payant (nouvel export `PAYANTS`,
   aujourd'hui Claude) n'est appelé, quel que soit le mode ; `statut()` le reflète.
 - Mémoire du quota épuisé (option `memoireQuota`, défaut `true`) : après un 429, le fournisseur n'est plus sollicité avant

@@ -12,11 +12,12 @@ import { analyserJson } from "./json.js";
 import { dureePause } from "./quota.js";
 import { fournisseurClaude, MODELE_CLAUDE } from "./fournisseurs/claude.js";
 import { fournisseurGemini, MODELE_GEMINI } from "./fournisseurs/gemini.js";
+import { fournisseurMistral, MODELE_MISTRAL } from "./fournisseurs/mistral.js";
 
 export { ErreurIA, NonConfigure, LIBELLES, codeDe, decrireErreur, estIndisponible, estSurcharge, journalErreur, analyserJson };
-export const MODELES = Object.freeze({ gemini: MODELE_GEMINI, claude: MODELE_CLAUDE });
+export const MODELES = Object.freeze({ gemini: MODELE_GEMINI, mistral: MODELE_MISTRAL, claude: MODELE_CLAUDE });
 export const MODES = Object.freeze({
-  AUTO: Object.freeze({ libelle: "Auto", aide: "Gemini (gratuit) d'abord ; Claude prend le relais quand le quota gratuit de Gemini est épuisé.", fournisseurs: ["gemini", "claude"] }),
+  AUTO: Object.freeze({ libelle: "Auto", aide: "Gemini puis Mistral (gratuits) ; Claude (payant) prend le relais quand leurs quotas gratuits sont épuisés.", fournisseurs: ["gemini", "mistral", "claude"] }),
   GEMINI: Object.freeze({ libelle: "Gemini uniquement", aide: "Jamais payant ; s'arrête quand le quota gratuit est épuisé.", fournisseurs: ["gemini"] }),
   CLAUDE: Object.freeze({ libelle: "Claude uniquement", aide: "Payant à l'usage (compte Anthropic), sans plafond quotidien.", fournisseurs: ["claude"] }),
 });
@@ -36,10 +37,10 @@ const dormir = (ms, signal) => new Promise((r) => {
 /**
  * Crée un routeur.
  * @param {object} options
- * @param {{gemini?: string|(() => string), claude?: string|(() => string)}} options.cles  clés API (ou fonctions qui les lisent)
+ * @param {{gemini?: string|(() => string), mistral?: string|(() => string), claude?: string|(() => string)}} options.cles  clés API (ou fonctions qui les lisent)
  * @param {string|(() => string|Promise<string>)} [options.mode="AUTO"]  mode, ou fonction qui le lit (ex. réglage de l'utilisateur)
- * @param {{gemini?: string, claude?: string}} [options.modeles]  modèles à utiliser à la place de MODELES
- * @param {{gemini?: () => Promise<any>, claude?: () => Promise<any>}} [options.charger]  chargement des SDK (navigateur sans compilation)
+ * @param {{gemini?: string, mistral?: string, claude?: string}} [options.modeles]  modèles à utiliser à la place de MODELES
+ * @param {{gemini?: () => Promise<any>, mistral?: () => Promise<any>, claude?: () => Promise<any>}} [options.charger]  chargement des SDK (navigateur sans compilation)
  * @param {boolean} [options.navigateur=false]  appel direct depuis un navigateur (clé de l'utilisateur)
  * @param {boolean} [options.repliServeur=true]  repli de Claude sur un autre modèle en cas de refus (paramètre `fallbacks`)
  * @param {boolean|(() => boolean)} [options.payant=true]  false : aucun fournisseur payant (PAYANTS) n'est jamais appelé, quel que soit le mode
@@ -48,7 +49,7 @@ const dormir = (ms, signal) => new Promise((r) => {
  * @param {object} [options.fournisseurs]  implémentations de remplacement (tests)
  */
 export function creerRouteurIA(options = {}) {
-  const cles = { gemini: enFonction(options.cles?.gemini ?? ""), claude: enFonction(options.cles?.claude ?? "") };
+  const cles = { gemini: enFonction(options.cles?.gemini ?? ""), mistral: enFonction(options.cles?.mistral ?? ""), claude: enFonction(options.cles?.claude ?? "") };
   const lireMode = enFonction(options.mode ?? "AUTO");
   const journal = options.journal ?? (() => {});
   const lirePayant = enFonction(options.payant ?? true);
@@ -57,6 +58,7 @@ export function creerRouteurIA(options = {}) {
   const reprises = {}; // fournisseur -> heure de reprise (ms) après un quota épuisé
   const fournisseurs = {
     gemini: fournisseurGemini({ cle: cles.gemini, modele: options.modeles?.gemini, charger: options.charger?.gemini ?? (() => import("@google/genai")) }),
+    mistral: fournisseurMistral({ cle: cles.mistral, modele: options.modeles?.mistral, charger: options.charger?.mistral ?? (() => import("@mistralai/mistralai")) }),
     claude: fournisseurClaude({ cle: cles.claude, modele: options.modeles?.claude, charger: options.charger?.claude ?? (() => import("@anthropic-ai/sdk")),
       navigateur: options.navigateur ?? false, repliServeur: options.repliServeur ?? true }),
     ...options.fournisseurs,
@@ -121,10 +123,12 @@ export function creerRouteurIA(options = {}) {
             continue;
           }
           const message = decrireErreur(nom, e);
+          const suivant = liste.slice(i + 1).find((n) => cles[n]?.()) ?? liste[i + 1]; // premier suivant qui a une clé
           if (!dernier && estIndisponible(e)) {
-            if (e?.enPause) journal(`ia-routeur : ${nom} en pause (quota épuisé), relais par ${liste[i + 1]}`);
-            else if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${liste[i + 1]}`);
-            passes.push({ fournisseur: nom, code: codeDe(e), message });
+            if (e?.enPause) journal(`ia-routeur : ${nom} en pause (quota épuisé), relais par ${suivant}`);
+            else if (!(e instanceof NonConfigure)) journal(`ia-routeur : ${nom} indisponible (${journalErreur(e)}), relais par ${suivant}`);
+            // Un fournisseur sans clé n'est pas une « passe » : on l'ignore sans bruit.
+            if (!(e instanceof NonConfigure)) passes.push({ fournisseur: nom, code: codeDe(e), message });
             echecs.push(e);
             break;
           }
@@ -149,7 +153,7 @@ export function creerRouteurIA(options = {}) {
   }
 
   /** Quels fournisseurs sont utilisables : clé présente et, pour un payant, autorisé (pour l'écran de réglages). */
-  const statut = () => ({ gemini: autorise("gemini") && Boolean(cles.gemini()), claude: autorise("claude") && Boolean(cles.claude()) });
+  const statut = () => Object.fromEntries(["gemini", "mistral", "claude"].map((n) => [n, autorise(n) && Boolean(cles[n]())]));
 
   return Object.freeze({ demander, disponibles, statut });
 }

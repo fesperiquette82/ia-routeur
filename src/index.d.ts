@@ -1,4 +1,4 @@
-export type Fournisseur = "gemini" | "claude";
+export type Fournisseur = "gemini" | "mistral" | "claude";
 export type Mode = "AUTO" | "GEMINI" | "CLAUDE";
 export type CodeErreur = "non_configure" | "annule" | "quota" | "cle" | "credit" | "surcharge" | "reponse_invalide" | "panne" | "reseau" | "autre";
 
@@ -28,10 +28,10 @@ export interface Reponse<T = unknown> {
   brut?: unknown;
 }
 export interface OptionsRouteur {
-  cles: { gemini?: string | (() => string); claude?: string | (() => string) };
+  cles: { gemini?: string | (() => string); mistral?: string | (() => string); claude?: string | (() => string) };
   mode?: Mode | string | (() => Mode | string | Promise<Mode | string>);
-  modeles?: { gemini?: string; claude?: string };
-  charger?: { gemini?: () => Promise<unknown>; claude?: () => Promise<unknown> };
+  modeles?: { gemini?: string; mistral?: string; claude?: string };
+  charger?: { gemini?: () => Promise<unknown>; mistral?: () => Promise<unknown>; claude?: () => Promise<unknown> };
   navigateur?: boolean;
   repliServeur?: boolean;
   /** false : aucun fournisseur payant (voir PAYANTS) n'est jamais appelé, quel que soit le mode. Défaut : true. */

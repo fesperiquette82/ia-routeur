@@ -5,7 +5,8 @@
 //   autre 5xx ou réseau : panne ; un autre fournisseur peut prendre le relais.
 //   400, 401, 403… : demande ou clé invalide ; un autre fournisseur n'y changerait rien.
 
-export const LIBELLES = { gemini: "Gemini", claude: "Claude" };
+export const LIBELLES = { gemini: "Gemini", mistral: "Mistral", claude: "Claude" };
+const GRATUITS = ["gemini", "mistral"];
 
 /** Levée quand un fournisseur n'a pas de clé : on passe au suivant sans bruit. */
 export class NonConfigure extends Error {
@@ -29,7 +30,11 @@ export class ErreurIA extends Error {
   }
 }
 
-export const statutDe = (e) => (typeof e?.status === "number" ? e.status : typeof e?.statut === "number" ? e.statut : null);
+// Statut HTTP : `status` (Gemini, Claude), `statusCode` (Mistral), `statut` (erreurs du routeur).
+export const statutDe = (e) => {
+  for (const champ of ["status", "statusCode", "statut"]) if (typeof e?.[champ] === "number") return e[champ];
+  return null;
+};
 export const estAnnulation = (e) => e?.name === "AbortError" || /abort/i.test(e?.constructor?.name || "");
 export const estSurcharge = (e) => [503, 529].includes(statutDe(e));
 
@@ -63,7 +68,7 @@ export function decrireErreur(fournisseur, e) {
     case "annule": return "Réponse interrompue.";
     case "quota": {
       const retour = typeof e?.reprise === "number" ? ` Retour prévu vers ${new Date(e.reprise).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}.` : "";
-      return (fournisseur === "gemini" ? "Gemini : quota gratuit épuisé pour l'instant." : `${nom} : trop de demandes ou crédit épuisé.`) + retour;
+      return (GRATUITS.includes(fournisseur) ? `${nom} : quota gratuit épuisé pour l'instant.` : `${nom} : trop de demandes ou crédit épuisé.`) + retour;
     }
     case "cle": return `${nom} : clé refusée, vérifiez-la.`;
     case "credit": return `${nom} : crédit API insuffisant.`;

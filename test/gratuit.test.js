@@ -19,7 +19,7 @@ test("payant: false — Claude n'est jamais appelé en AUTO, même avec une clé
   await assert.rejects(ia.demander({ tours }), (e) => e instanceof ErreurIA && e.code === "quota");
   assert.equal(claude.appels, 0);
   assert.deepEqual(await ia.disponibles(), ["gemini"]);
-  assert.deepEqual(ia.statut(), { gemini: true, claude: false });
+  assert.deepEqual(ia.statut(), { gemini: true, mistral: false, claude: false });
 });
 
 test("payant: false — le mode CLAUDE échoue sans appel", async () => {

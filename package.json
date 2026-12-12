@@ -1,7 +1,7 @@
 {
   "name": "ia-routeur",
   "version": "1.1.0",
-  "description": "Routeur d'IA commun : Gemini (offre gratuite) puis Claude en relais, avec une interface stable. Navigateur et Node.",
+  "description": "Routeur d'IA commun : Gemini puis Mistral (offres gratuites), Claude en relais, avec une interface stable. Navigateur et Node.",
   "type": "module",
   "exports": {
     ".": "./src/index.js",
@@ -16,11 +16,13 @@
   },
   "peerDependencies": {
     "@anthropic-ai/sdk": ">=1.0.0",
-    "@google/genai": ">=2.0.0"
+    "@google/genai": ">=2.0.0",
+    "@mistralai/mistralai": ">=1.0.0"
   },
   "peerDependenciesMeta": {
     "@anthropic-ai/sdk": { "optional": true },
-    "@google/genai": { "optional": true }
+    "@google/genai": { "optional": true },
+    "@mistralai/mistralai": { "optional": true }
   },
   "devDependencies": {
     "esbuild": "^0.25.0"
